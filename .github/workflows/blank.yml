@@ -7,126 +7,199 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: one-time-zip-extractor
+  cancel-in-progress: false
+
 jobs:
   extract:
     runs-on: ubuntu-latest
 
     steps:
+      # Stage 0: Checkout latest main
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
 
+      # Stage 1: Find exactly one ZIP
       - name: Find ZIP in repository root
         id: findzip
         shell: bash
         run: |
           mapfile -t ZIPS < <(
-            find . -maxdepth 1 -type f -iname '*.zip'
+            find . -maxdepth 1 -type f -iname '*.zip' -print
           )
 
           if [ "${#ZIPS[@]}" -eq 0 ]; then
-            echo "No ZIP file found in repository root."
+            echo "ERROR: No ZIP found."
             exit 1
           fi
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
-            echo "Multiple ZIP files found. Stopping safely."
+            echo "ERROR: Multiple ZIP files found."
             exit 1
           fi
 
           echo "zip=${ZIPS[0]}" >> "$GITHUB_OUTPUT"
           echo "Found: ${ZIPS[0]}"
 
+      # Stage 2: Validate archive
       - name: Validate ZIP safely
         env:
           ZIP_PATH: ${{ steps.findzip.outputs.zip }}
+        shell: bash
         run: |
           python - <<'PY'
-          import os, zipfile, stat
+          import os
+          import zipfile
+          import stat
 
           path = os.environ["ZIP_PATH"]
 
           with zipfile.ZipFile(path) as z:
-              if z.testzip():
+              if z.testzip() is not None:
                   raise SystemExit("ZIP integrity check failed.")
 
               names = set()
+              files = set()
+              directories = set()
 
               for item in z.infolist():
                   name = item.filename.replace("\\", "/")
-                  parts = name.split("/")
+                  parts = name.rstrip("/").split("/")
 
-                  if (name.startswith("/") or
-                      ".." in parts or
-                      any(":" in p for p in parts)):
-                      raise SystemExit("Unsafe ZIP path detected.")
+                  if (
+                      not name
+                      or name.startswith("/")
+                      or ".." in parts
+                      or any(":" in p for p in parts)
+                  ):
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
 
                   if stat.S_ISLNK(item.external_attr >> 16):
-                      raise SystemExit("ZIP symlinks are not allowed.")
+                      raise SystemExit("ZIP symlinks forbidden.")
 
                   if name in names:
-                      raise SystemExit("Duplicate ZIP entries detected.")
+                      raise SystemExit(f"Duplicate ZIP entry: {name}")
 
                   names.add(name)
 
-          print("ZIP passed safety and integrity checks.")
+                  if item.is_dir():
+                      directories.add(name.rstrip("/"))
+                  else:
+                      files.add(name)
+
+              for name in files:
+                  parts = name.split("/")
+                  for i in range(1, len(parts)):
+                      parent = "/".join(parts[:i])
+                      if parent in files:
+                          raise SystemExit(
+                              f"File/directory conflict: {parent}"
+                          )
+
+              for name in directories:
+                  if name in files:
+                      raise SystemExit(
+                          f"File/directory conflict: {name}"
+                      )
+
+          print("ZIP validation successful.")
           PY
 
+      # Stage 3: Four extraction methods
       - name: Extract with four-stage resilience
         env:
           ZIP_PATH: ${{ steps.findzip.outputs.zip }}
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           TMP="$RUNNER_TEMP/zip-extraction"
+          export TMP_DIR="$TMP"
+
           SUCCESS=0
 
+          verify_extraction() {
+            python - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          root = Path(os.environ["TMP_DIR"])
+
+          with zipfile.ZipFile(os.environ["ZIP_PATH"]) as z:
+              for item in z.infolist():
+                  name = item.filename.replace("\\", "/")
+                  target = root.joinpath(*name.rstrip("/").split("/"))
+
+                  if item.is_dir():
+                      if not target.is_dir():
+                          raise SystemExit(f"Missing directory: {name}")
+                  elif not target.is_file():
+                      raise SystemExit(f"Missing file: {name}")
+
+                  elif target.stat().st_size != item.file_size:
+                      raise SystemExit(f"Size mismatch: {name}")
+
+          print("Extraction verification successful.")
+          PY
+          }
+
           # Stage 1: Python
-          echo "Trying Stage 1: Python..."
+          echo "STAGE 1: Python"
+
           rm -rf "$TMP"
           mkdir -p "$TMP"
 
           if python -m zipfile -e "$ZIP_PATH" "$TMP" &&
-             python -c '
-          import os, zipfile
-          z = zipfile.ZipFile(os.environ["ZIP_PATH"])
-          assert all(
-              os.path.exists(os.path.join(
-                  os.environ["TMP_DIR"], n
-              ))
-              for n in z.namelist()
-          )
-          ' TMP_DIR="$TMP"; then
+             verify_extraction; then
             SUCCESS=1
+            echo "Stage 1 successful."
           fi
 
           # Stage 2: Linux unzip
           if [ "$SUCCESS" -eq 0 ]; then
-            echo "Trying Stage 2: unzip..."
+            echo "STAGE 2: Linux unzip"
+
             rm -rf "$TMP"
             mkdir -p "$TMP"
 
             if unzip -t "$ZIP_PATH" &&
-               unzip -q "$ZIP_PATH" -d "$TMP"; then
+               unzip -q "$ZIP_PATH" -d "$TMP" &&
+               verify_extraction; then
               SUCCESS=1
+              echo "Stage 2 successful."
             fi
           fi
 
           # Stage 3: PowerShell
           if [ "$SUCCESS" -eq 0 ]; then
-            echo "Trying Stage 3: PowerShell..."
+            echo "STAGE 3: PowerShell"
+
             rm -rf "$TMP"
             mkdir -p "$TMP"
 
+            if ! command -v pwsh >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y powershell
+            fi
+
             if pwsh -NoProfile -Command \
-              'Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $env:TMP_DIR -Force'; then
+              'Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $env:TMP_DIR -Force' &&
+              verify_extraction; then
               SUCCESS=1
+              echo "Stage 3 successful."
             fi
           fi
 
           # Stage 4: 7-Zip
           if [ "$SUCCESS" -eq 0 ]; then
-            echo "Trying Stage 4: 7-Zip..."
+            echo "STAGE 4: 7-Zip"
+
             rm -rf "$TMP"
             mkdir -p "$TMP"
 
@@ -136,23 +209,34 @@ jobs:
             fi
 
             if 7z t "$ZIP_PATH" &&
-               7z x "$ZIP_PATH" "-o$TMP" -y; then
+               7z x "$ZIP_PATH" "-o$TMP" -y &&
+               verify_extraction; then
               SUCCESS=1
+              echo "Stage 4 successful."
             fi
           fi
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "All four extraction stages failed."
+            echo "ERROR: All four extraction stages failed."
             exit 1
           fi
 
-          echo "Extraction completed."
+          echo "Extraction completed successfully."
 
-          # Verify extracted files and prevent overwriting
-          export TMP_DIR="$TMP"
+      # Stage 4: Check conflicts and copy files
+      - name: Copy extracted files safely
+        env:
+          ZIP_PATH: ${{ steps.findzip.outputs.zip }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export TMP_DIR="$RUNNER_TEMP/zip-extraction"
 
           python - <<'PY'
-          import os, zipfile, shutil
+          import os
+          import zipfile
+          import shutil
           from pathlib import Path
 
           archive = Path(os.environ["ZIP_PATH"])
@@ -160,51 +244,101 @@ jobs:
           root = Path.cwd()
 
           with zipfile.ZipFile(archive) as z:
+
+              # Check all conflicts before copying anything.
               for item in z.infolist():
-                  target = root / item.filename
+                  name = item.filename.replace("\\", "/")
+                  relative = Path(*name.rstrip("/").split("/"))
+                  target = root / relative
 
-                  if target.exists() and not target.is_dir():
-                      raise SystemExit(
-                          f"Existing file would be overwritten: {target}"
-                      )
-
-                  if target.is_dir() and not item.is_dir():
-                      raise SystemExit(
-                          f"Directory conflict: {target}"
-                      )
-
-              for item in z.infolist():
                   if item.is_dir():
+                      if target.exists() and not target.is_dir():
+                          raise SystemExit(
+                              f"Directory conflict: {target}"
+                          )
+                  else:
+                      if target.exists():
+                          raise SystemExit(
+                              f"Refusing to overwrite: {target}"
+                          )
+
+                      parent = target.parent
+
+                      while parent != root:
+                          if parent.exists() and not parent.is_dir():
+                              raise SystemExit(
+                                  f"Parent conflict: {parent}"
+                              )
+                          parent = parent.parent
+
+              # Copy only after every conflict check passes.
+              for item in z.infolist():
+                  name = item.filename.replace("\\", "/")
+                  relative = Path(*name.rstrip("/").split("/"))
+                  target = root / relative
+
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
                       continue
 
-                  source = temp / item.filename
-                  target = root / item.filename
+                  source = temp / relative
 
                   if not source.is_file():
                       raise SystemExit(
-                          f"Missing extracted file: {item.filename}"
+                          f"Missing extracted file: {name}"
+                      )
+
+                  if source.stat().st_size != item.file_size:
+                      raise SystemExit(
+                          f"File size mismatch: {name}"
                       )
 
                   target.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copy2(source, target)
 
+              # Final verification
               for item in z.infolist():
-                  if not item.is_dir():
-                      if not (root / item.filename).is_file():
-                          raise SystemExit("Final verification failed.")
+                  if item.is_dir():
+                      continue
 
-          print("All extracted files verified.")
+                  name = item.filename.replace("\\", "/")
+                  target = root / Path(*name.split("/"))
+
+                  if not target.is_file():
+                      raise SystemExit(
+                          f"Final verification failed: {name}"
+                      )
+
+                  if target.stat().st_size != item.file_size:
+                      raise SystemExit(
+                          f"Final size mismatch: {name}"
+                      )
+
+          print("All files copied and verified.")
           PY
 
-          # Delete original ZIP only after verified extraction
-          rm "$ZIP_PATH"
+      # Stage 5: Delete ZIP only after success
+      - name: Delete original ZIP
+        env:
+          ZIP_PATH: ${{ steps.findzip.outputs.zip }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f "$ZIP_PATH"
+          rm -- "$ZIP_PATH"
 
           echo "Original ZIP deleted successfully."
 
+      # Stage 6: Commit and push
       - name: Commit extracted files
+        shell: bash
         run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add -A
 
@@ -214,4 +348,7 @@ jobs:
           fi
 
           git commit -m "Extract ZIP archive and remove original"
-          git push
+
+          git push origin HEAD:main
+
+          echo "Changes successfully pushed to main."
