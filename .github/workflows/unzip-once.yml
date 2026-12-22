@@ -1,13 +1,9 @@
-name: Validate Dependabot Config
-
-on:
-  pull_request:
-    paths:
-      - '.github/dependabot.yml'
-      - '.github/dependabot.yaml'
-
-permissions:
-  contents: read
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
 
 jobs:
   validate:
