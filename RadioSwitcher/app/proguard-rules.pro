@@ -1,0 +1,2 @@
+-keep class com.example.radioswitcher.MainActivity { *; }
+-keep class com.example.radioswitcher.RadioTileService { *; }

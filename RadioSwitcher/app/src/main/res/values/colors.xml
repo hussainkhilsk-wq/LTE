@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rust">#E07A5F</color>
+    <color name="rust_dark">#C85A32</color>
+    <color name="bg_dark">#120B09</color>
+    <color name="bg_light">#F4EAE6</color>
+    <color name="text_light">#F4EAE6</color>
+    <color name="text_dark">#2E1A12</color>
+</resources>
